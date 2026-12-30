@@ -1,4 +1,4 @@
-py multisim.py ssim.txt --port COM4 --protocol DSM115200 --loop --starttime 113000 
+py multisim.py sim.txt --port COM3 --protocol DSM115200 --loop --starttime 113000 --enable-datastream --virtual DSM00:DSM04:5W:mirror
 REM ------------------------------------------------------------
 REM multisim.py arguments overview
 REM ------------------------------------------------------------
@@ -39,6 +39,10 @@ REM   Example: --id DSM00
 REM
 REM --enable-remapDSM00
 REM Remap DSM00 to ID 100 for the tracking (0x64)
+REM
+REM --virtual <SRC:NEW:OFFSET[:mirror]>
+REM   Copy a DSM ID to a new ID, moved by km (N/E/S/W), optionally mirrored (CCW becomes CW)
+REM   Example: --virtual DSM00:DSM04:5W:mirror
 REM
 REM --loop
 REM At the end of the data file, restart.

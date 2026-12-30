@@ -430,9 +430,17 @@ HIGHLIGHT_PALETTE = [
 ]
 
 
+# Virtual sources get their own colour, unless highlighted explicitly.
+VIRTUAL_COLOR = "\033[38;5;208m"  # orange
+
+
 def hprint(dsm_id, *parts):
     text = " ".join(str(p) for p in parts)
     color = highlight_color_map.get(dsm_id)
+    if any(v.new_id == dsm_id for v in virtual_sources):
+        color = color or VIRTUAL_COLOR
+        # The progress tag resets the colour, so set it again for the suffix
+        text += f" {color}(virtual)"
     if color:
         print(f"{color}{text}{RESET}")
     else:
@@ -456,6 +464,132 @@ def parse_dsm_line(line):
     status = parts[7]
 
     return timestamp_ms, dsm_id, hhmmss, lat, lon, alt, speed, course, status
+
+
+# -------------------------------------------------
+# Virtual sources (displaced copies of a recorded DSM ID)
+# -------------------------------------------------
+
+KM_PER_DEG = 111.195  # mean earth radius 6371 km
+
+# Virtual lines are sent this long after the line they copy, so receivers that
+# split frames on idle time don't see two frames glued together.
+VIRTUAL_DELAY_MS = 20
+
+
+class VirtualSource:
+    def __init__(self, src_id, new_id, east_km, north_km, mirror):
+        self.src_id = src_id
+        self.new_id = new_id
+        self.east_km = east_km
+        self.north_km = north_km
+        self.mirror = mirror
+        self.anchor_lon = None  # set by prepare_virtual_sources()
+
+    def transform(self, lat, lon, course):
+        # Work in east-west distance rather than raw degrees, so the track keeps
+        # its size when it moves to another latitude.
+        east = (lon - self.anchor_lon) * math.cos(math.radians(lat))
+        if self.mirror:
+            east = -east
+            course = round(360.0 - course, 1) % 360.0
+
+        new_lat = lat + self.north_km / KM_PER_DEG
+        east += self.east_km / KM_PER_DEG
+        new_lon = self.anchor_lon + east / math.cos(math.radians(new_lat))
+        new_lon = (new_lon + 180.0) % 360.0 - 180.0
+        return new_lat, new_lon, course
+
+    def make_line(self, line):
+        ts, _, _, lat, lon, _, _, course, _ = parse_dsm_line(line)
+        lat, lon, course = self.transform(lat, lon, course)
+
+        parts = line.split("]", 1)[1].strip().split(",")
+        parts[0] = parts[0][:4] + self.new_id
+        parts[2] = f"{lat:+09.5f}"
+        parts[3] = f"{lon:+010.5f}"
+        parts[6] = f"{course:.1f}"
+        return f"[{ts + VIRTUAL_DELAY_MS}]\t{','.join(parts)}\n"
+
+
+def parse_virtual_spec(spec):
+    """SRC:NEW[:OFFSET...][:mirror], e.g. DSM00:DSM20:5W:2N:mirror (offsets in km)."""
+    fields = [p.strip().upper() for p in spec.split(":")]
+    if len(fields) < 3:
+        raise ValueError("expected SRC:NEW:OFFSET[:OFFSET][:mirror], e.g. DSM00:DSM20:5W:mirror")
+
+    src_id, new_id = (p.replace("DSM", "") for p in fields[:2])
+    for i in (src_id, new_id):
+        if not is_valid_hex_byte(i):
+            raise ValueError(f"'{i}' is not a two-digit hex DSM ID (decimal 100 is DSM64; "
+                             "a DSM00 remapped to 100 is still DSM00 here)")
+    if src_id == new_id:
+        raise ValueError("the new ID must differ from the source ID")
+
+    east = north = 0.0
+    mirror = False
+    for p in fields[2:]:
+        if p == "MIRROR":
+            mirror = True
+            continue
+        try:
+            km = float(p[:-1])
+            if not math.isfinite(km):
+                raise ValueError
+            de, dn = {"E": (1, 0), "W": (-1, 0), "N": (0, 1), "S": (0, -1)}[p[-1:]]
+        except (ValueError, KeyError):
+            raise ValueError(f"'{p}' is not an offset in km like 5W or 2.5N, nor 'mirror'") from None
+        east += km * de
+        north += km * dn
+
+    return VirtualSource(src_id, new_id, east, north, mirror)
+
+
+def prepare_virtual_sources(path, sources, start):
+    """Check the IDs against the file and anchor each source on its first fix
+    at/after the start time (first 0F fix if there is one)."""
+    seen = set()
+    first_any = {}
+    first_good = {}
+    started = start is None
+
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.startswith("["):
+                continue
+            try:
+                _, dsm_id, hhmmss, _, lon, _, _, _, status = parse_dsm_line(line)
+                started = started or int(hhmmss) >= start
+            except Exception:
+                continue
+            seen.add(dsm_id)
+            if started:
+                first_any.setdefault(dsm_id, lon)
+                if status == "0F":
+                    first_good.setdefault(dsm_id, lon)
+
+    used = set(seen)
+    for v in sources:
+        if v.src_id not in first_any:
+            raise ValueError(f"source DSM{v.src_id} has no data in {path} (at/after the start time)")
+        if v.new_id in used:
+            raise ValueError(f"new ID DSM{v.new_id} is already in use")
+        used.add(v.new_id)
+        v.anchor_lon = first_good.get(v.src_id, first_any[v.src_id])
+
+
+def with_virtual_lines(lines, sources):
+    """Yield every line, each followed by its virtual copies."""
+    for line in lines:
+        yield line
+        if not sources or not line.startswith("["):
+            continue
+        try:
+            dsm_id = parse_dsm_line(line)[1]
+            copies = [v.make_line(line) for v in sources if v.src_id == dsm_id]
+        except Exception:
+            continue  # the playback loop reports unparsable lines
+        yield from copies
 
 
 def hex_dump(data):
@@ -508,6 +642,7 @@ parser.add_argument("--require-0F", action="store_true")
 parser.add_argument("--ignore", action="append", default=[])
 parser.add_argument("--id", help="DSM ID to filter (used with GPGGA/LIVETOOLS and livetools-server)")
 parser.add_argument("--highlight", action="append", default=[], help="DSM ID(s) to highlight in the console with a distinct colour so they stand out (e.g. --highlight DSM01, --highlight DSM01,DSM03, or repeat the flag). Each highlighted ID gets its own colour.")
+parser.add_argument("--virtual", action="append", default=[], metavar="SRC:NEW:OFFSET[:mirror]", help="Add a virtual source: a copy of DSM ID SRC sent as DSM ID NEW, displaced by one or more offsets in km (N/E/S/W), optionally mirrored east-west so CCW turns become CW. E.g. --virtual DSM00:DSM20:5W or --virtual DSM00:DSM20:5W:2N:mirror. Can be repeated.")
 parser.add_argument("--DSM-out", dest="dsm_out", help="Optional mirror output of raw DSM at 115200 baud (e.g. COM12)")
 
 parser.add_argument("--prave-id-map", dest="prave_id_map", help="Optional JSON file mapping DSM hex IDs to PRAVE numeric 'From ID' values (PRAVE115200 only). Defaults to prave_id_map.json next to this script, or a built-in default if that file is absent.")
@@ -541,6 +676,21 @@ if args.starttime:
         print("Invalid --starttime format, expected HHMMSS (e.g. 104750)")
         sys.exit(1)
     start_hhmmss = int(args.starttime)
+
+virtual_sources = []
+if args.virtual:
+    try:
+        virtual_sources = [parse_virtual_spec(s) for s in args.virtual]
+        prepare_virtual_sources(args.file, virtual_sources, start_hhmmss)
+    except (ValueError, OSError) as e:
+        print(f"Invalid --virtual: {e}")
+        sys.exit(1)
+
+    print("Virtual sources:")
+    for v in virtual_sources:
+        hprint(v.new_id, f"  DSM{v.new_id} = DSM{v.src_id} moved {v.east_km:+g} km east, {v.north_km:+g} km north"
+               + (", mirrored" if v.mirror else ""))
+    print()
 
 
 # -------------------------------------------------
@@ -634,6 +784,10 @@ else:
 if args.override_baudrate:
     print(f"Overriding baud rate: {baud} -> {args.override_baudrate}")
     baud = args.override_baudrate
+
+if mode_name in ("AMP", "Kenwood") and args.enable_remapDSM00 and any(v.new_id == "64" for v in virtual_sources):
+    print("Invalid --virtual: new ID DSM64 clashes with DSM00, which --enable-remapDSM00 sends as 0x64")
+    sys.exit(1)
 
 # -------------------------------------------------
 # PRAVE ID map (DSM hex ID -> PRAVE numeric "From ID")
@@ -761,7 +915,7 @@ while True:
     started = False if start_hhmmss is not None else True
 
     with open(args.file, "r", encoding="utf-8") as f:
-        for line in f:
+        for line in with_virtual_lines(f, virtual_sources):
             if not line.startswith("["):
                 continue
 
@@ -828,7 +982,8 @@ while True:
 
             # Timing based on log timestamps
             if last_ts is not None:
-                time.sleep((ts - last_ts) / 1000.0)
+                # Virtual lines are slightly delayed and may pass the next recorded one
+                time.sleep(max(0, ts - last_ts) / 1000.0)
             last_ts = ts
 
             # -------------------------------------------------

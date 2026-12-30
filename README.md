@@ -39,6 +39,8 @@ Originally developed for the **TS-D tracking platform**, but designed to be a st
 
 * Multi-vehicle simulation support
 
+* Virtual sources: displaced (and optionally mirrored) copies of a recorded DSM ID
+
 ---
 
 # 📦 Requirements
@@ -322,6 +324,36 @@ Example:
 
 ```bash
 --highlight DSM01,DSM03
+```
+
+---
+
+## Virtual Sources
+
+### `--virtual <SRC:NEW:OFFSET[:OFFSET][:mirror]>`
+
+Add a copy of an existing DSM ID at another location, under a new ID. The copy has the same time, altitude, speed and status as the original, and works with every protocol, filter and server.
+
+* `SRC` / `NEW`: two-digit hex DSM IDs. `NEW` must not already occur in the file. DSM00 remapped to 100 by `--enable-remapDSM00` is still `DSM00` here.
+* `OFFSET`: distance in km plus direction `N`, `E`, `S` or `W`, e.g. `5W`. Combine them for a diagonal: `5W:2N`.
+* `mirror`: flip the track east-west, so counter-clockwise turns become clockwise. The heading is mirrored along with it (90° becomes 270°), so it still matches the movement.
+
+With `mirror`, the offset applies to the source's first fix (at/after `--starttime`). From there the copy goes west when the original goes east, so the distance between them varies.
+
+Can be repeated. `--ignore SRC` hides the original but keeps the copy.
+
+In the console, virtual lines are orange and end with `(virtual)`. If the new ID is also given to `--highlight`, its highlight colour is used instead.
+
+Example: DSM00 also as DSM20, 5 km to the west:
+
+```bash
+--virtual DSM00:DSM20:5W
+```
+
+Same, but mirrored:
+
+```bash
+--virtual DSM00:DSM20:5W:mirror
 ```
 
 ---
